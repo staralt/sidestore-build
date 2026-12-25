@@ -72,12 +72,13 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           python3 scripts/ci/workflow.py build
 
-      - name: Check that both patches are in the IPA
+      - name: Check that the patches are in the IPA
         working-directory: SideStore
         run: |
           unzip -q SideStore.ipa -d check
           grep -rqa "EMP socket rebound" check/Payload/SideStore.app
           grep -rqa "connection dropped" check/Payload/SideStore.app
+          grep -rqa "No network path satisfied" check/Payload/SideStore.app
 
       - name: Publish IPA
         working-directory: SideStore
