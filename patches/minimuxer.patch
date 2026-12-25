@@ -1,0 +1,93 @@
+diff --git a/Sources/MinimuxerError.swift b/Sources/MinimuxerError.swift
+index 7ad62e6..dbadfb3 100644
+--- a/Sources/MinimuxerError.swift
++++ b/Sources/MinimuxerError.swift
+@@ -138,6 +138,14 @@ extension DeviceGatewayError {
+                lower.contains("no route to host")   || lower.contains("connection refused")
+     }
+ 
++    // The peer closed an established connection. Unlike the other VPN drops (no route, refused),
++    // this is often transient and a fresh attempt can succeed.
++    var isConnectionDrop: Bool {
++        guard isVPNDrop else { return false }
++        let lower = reason.lowercased()
++        return !lower.contains("no route to host") && !lower.contains("connection refused")
++    }
++
+     var isRetryable: Bool {
+         (code == .connectionFailed || code == .noConnection) && !isVPNDrop
+     }
+diff --git a/Sources/MinimuxerImpl.swift b/Sources/MinimuxerImpl.swift
+index 4c05971..d8768d4 100644
+--- a/Sources/MinimuxerImpl.swift
++++ b/Sources/MinimuxerImpl.swift
+@@ -220,15 +220,29 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+         return .success(true)
+     } 
+ 
+-    private func runWithChecks<T: Sendable>(_ context: String, catchAll: @escaping (String) -> MinimuxerError, action: @escaping @Sendable () async throws -> T) async throws(MinimuxerError) -> T {
+-        do {
+-            return try await matchingPriority {
+-                try await action()
++    // Waits before each retry of a dropped connection: 3 retries, 3.5s in total
++    private static let dropRetryDelaysNs: [UInt64] = [500_000_000, 1_000_000_000, 2_000_000_000]
++
++    // retryOnDrop: only for actions that are safe to repeat, since the device may have completed
++    // the request before the connection dropped. The gateway replaces a dead tunnel by itself when
++    // the next attempt fails to connect, so it must not be invalidated here (it may be in use).
++    private func runWithChecks<T: Sendable>(_ context: String, retryOnDrop: Bool = false, catchAll: @escaping (String) -> MinimuxerError, action: @escaping @Sendable () async throws -> T) async throws(MinimuxerError) -> T {
++        var delays = retryOnDrop ? Self.dropRetryDelaysNs[...] : []
++        while true {
++            do {
++                return try await matchingPriority {
++                    try await action()
++                }
++            } catch let err as DeviceGatewayError {
++                // Task.sleep throws if cancelled: give up with the original error
++                if err.isConnectionDrop, let delay = delays.popFirst(), (try? await Task.sleep(nanoseconds: delay)) != nil {
++                    debugLog("[minimuxer] connection dropped \(context), retrying (\(delays.count) more left): \(err.reason)")
++                    continue
++                }
++                throw err.asMinimuxerError(protocol: activeProtocol, catchAll: catchAll)
++            } catch {
++                throw (error as? MinimuxerError) ?? catchAll("\(error)")
+             }
+-        } catch let err as DeviceGatewayError {
+-            throw err.asMinimuxerError(protocol: activeProtocol, catchAll: catchAll)
+-        } catch {
+-            throw (error as? MinimuxerError) ?? catchAll("\(error)")
+         }
+     }
+ 
+@@ -413,19 +427,19 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+     }
+ 
+     func fetchUDID() async throws(MinimuxerError) -> String {
+-        try await runWithChecks("while fetching device UDID", catchAll: MinimuxerError.fetchUDID) {
++        try await runWithChecks("while fetching device UDID", retryOnDrop: true, catchAll: MinimuxerError.fetchUDID) {
+             try await self.gateway.fetchUDID()
+         }
+     }
+ 
+     func sendIpaAfc(bundleId: String, ipaBytes: Data) async throws(MinimuxerError) {
+-        try await runWithChecks("while sending IPA via AFC", catchAll: MinimuxerError.rwAfc) {
++        try await runWithChecks("while sending IPA via AFC", retryOnDrop: true, catchAll: MinimuxerError.rwAfc) {
+             try await self.gateway.sendIpaAfc(bundleId: bundleId, ipaBytes: ipaBytes)
+         }
+     }
+ 
+     func sendAppBundleAfc(bundleId: String, appURL: URL) async throws(MinimuxerError) {
+-        try await runWithChecks("while sending App Bundle via AFC", catchAll: MinimuxerError.rwAfc) {
++        try await runWithChecks("while sending App Bundle via AFC", retryOnDrop: true, catchAll: MinimuxerError.rwAfc) {
+             try await self.gateway.sendAppBundleAfc(bundleId: bundleId, appURL: appURL)
+         }
+     }
+@@ -469,7 +483,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+     }
+ 
+     func installProvisioningProfile(profile: Data) async throws(MinimuxerError) {
+-        try await runWithChecks("while installing profile", catchAll: MinimuxerError.profileInstall) {
++        try await runWithChecks("while installing profile", retryOnDrop: true, catchAll: MinimuxerError.profileInstall) {
+             try await self.gateway.installProvisioningProfile(profile: profile)
+         }
+     }

@@ -1,0 +1,102 @@
+name: Build patched SideStore
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SIDESTORE_REF: 452e5f97796e8feae1725e7b15f4b1b0923c8a08
+  EM_PROXY_REF: 6e117e140ca7cff4ff106bdefa18147552a0e592
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: config
+
+      - uses: actions/checkout@v7
+        with:
+          repository: SideStore/SideStore
+          ref: ${{ env.SIDESTORE_REF }}
+          submodules: recursive
+          path: SideStore
+
+      - uses: actions/checkout@v7
+        with:
+          repository: SideStore/em_proxy
+          ref: ${{ env.EM_PROXY_REF }}
+          path: em_proxy
+
+      - name: Setup tools
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          brew install ldid xcbeautify
+          rustup target add aarch64-apple-ios
+
+      - name: Apply patches
+        run: |
+          git -C em_proxy apply --verbose "$PWD/config/patches/em_proxy.patch"
+          git -C SideStore/Dependencies/minimuxer apply --verbose "$PWD/config/patches/minimuxer.patch"
+
+      - name: Test EMProxy rebind
+        id: rebind
+        continue-on-error: true
+        working-directory: em_proxy
+        run: cargo test --test test_rebind
+
+      - name: Build EMProxy
+        working-directory: em_proxy
+        run: |
+          BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            cargo build --release --target aarch64-apple-ios
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libem_proxy.a -headers include \
+            -output ../SideStore/Dependencies/minimuxer/EMProxy.xcframework
+          python3 ../config/wire_emproxy.py ../SideStore/Dependencies/minimuxer/Package.swift
+
+      - name: Build SideStore
+        working-directory: SideStore
+        run: |
+          VERSION=$(python3 scripts/ci/workflow.py compute-normalized \
+            "$(python3 scripts/ci/workflow.py get-marketing-version)" \
+            "$GITHUB_RUN_NUMBER" "$(python3 scripts/ci/workflow.py commit-id)")
+          python3 scripts/ci/workflow.py set-marketing-version "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          python3 scripts/ci/workflow.py build
+
+      - name: Check that both patches are in the IPA
+        working-directory: SideStore
+        run: |
+          unzip -q SideStore.ipa -d check
+          grep -rqa "EMP socket rebound" check/Payload/SideStore.app
+          grep -rqa "connection dropped" check/Payload/SideStore.app
+
+      - name: Publish IPA
+        working-directory: SideStore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER" SideStore.ipa \
+            --repo "$GITHUB_REPOSITORY" --title "SideStore $VERSION (patched)" \
+            --notes "SideStore $SIDESTORE_REF. EMProxy rebind test on macOS: ${{ steps.rebind.outcome }}."
+
+      - name: Publish build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LOG=SideStore/build/logs/build.log
+          if [ ! -f "$LOG" ]; then
+            LOG=build.log
+            echo "Failed before the SideStore build started" > "$LOG"
+          fi
+          gh release create "failed-$GITHUB_RUN_NUMBER" "$LOG" --prerelease \
+            --repo "$GITHUB_REPOSITORY" --title "Failed build $GITHUB_RUN_NUMBER" --notes "Build log"
