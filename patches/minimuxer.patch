@@ -18,10 +18,30 @@ index 7ad62e6..dbadfb3 100644
          (code == .connectionFailed || code == .noConnection) && !isVPNDrop
      }
 diff --git a/Sources/MinimuxerImpl.swift b/Sources/MinimuxerImpl.swift
-index 4c05971..d8768d4 100644
+index 4c05971..733c3f7 100644
 --- a/Sources/MinimuxerImpl.swift
 +++ b/Sources/MinimuxerImpl.swift
-@@ -220,15 +220,29 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+@@ -114,15 +114,11 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+             return .failure(.notStarted("Minimuxer has not been started"))
+         }
+ 
+-        // check connection status first
+-        if withNetworkCheck && !(
+-            self.network.isWifiSatisfied   /* ||
+-            self.network.isWiredSatisfied     ||
+-            self.network.isUsbSatisfied       ||
+-            self.network.isBridgeSatisfied */
+-        ){
++        // check connection status first. Wi-Fi is not required: the device can also be reachable over
++        // cellular, and the endpoint and UDID checks below verify the actual device connection
++        if withNetworkCheck && !self.network.isPathSatisfied {
+             debugLog("[minimuxer] minimuxer not ready: no network connection")
+-            return .failure(.noConnection("No wifi interface satisfied"))
++            return .failure(.noConnection("No network path satisfied"))
+         }
+ 
+         // check connection mode
+@@ -220,15 +216,29 @@ final internal class MinimuxerImpl: MinimuxerAPI {
          return .success(true)
      } 
  
@@ -59,7 +79,7 @@ index 4c05971..d8768d4 100644
          }
      }
  
-@@ -413,19 +427,19 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+@@ -413,19 +423,19 @@ final internal class MinimuxerImpl: MinimuxerAPI {
      }
  
      func fetchUDID() async throws(MinimuxerError) -> String {
@@ -82,7 +102,7 @@ index 4c05971..d8768d4 100644
              try await self.gateway.sendAppBundleAfc(bundleId: bundleId, appURL: appURL)
          }
      }
-@@ -469,7 +483,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
+@@ -469,7 +479,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
      }
  
      func installProvisioningProfile(profile: Data) async throws(MinimuxerError) {
@@ -91,3 +111,19 @@ index 4c05971..d8768d4 100644
              try await self.gateway.installProvisioningProfile(profile: profile)
          }
      }
+diff --git a/Sources/Services/NetworkObserverService.swift b/Sources/Services/NetworkObserverService.swift
+index f84590e..690770c 100644
+--- a/Sources/Services/NetworkObserverService.swift
++++ b/Sources/Services/NetworkObserverService.swift
+@@ -183,6 +183,11 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
+         return true
+     }
+     
++    // True on any usable network, including cellular
++    var isPathSatisfied: Bool {
++        return monitor.currentPath.status == .satisfied
++    }
++
+     var isWifiSatisfied: Bool {
+         let path = monitor.currentPath
+         return path.status == .satisfied && path.usesInterfaceType(.wifi)
